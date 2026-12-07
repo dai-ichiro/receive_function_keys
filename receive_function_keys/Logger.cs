@@ -17,7 +17,7 @@ namespace receive_function_keys
                 lock (_lock)
                 {
                     string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, LogFileName);
-                    string logEntry = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} - {message}{Environment.NewLine}";
+                    string logEntry = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} - {message}{Environment.NewLine}";
                     File.AppendAllText(path, logEntry);
                 }
             }
