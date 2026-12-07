@@ -7,8 +7,37 @@ namespace receive_function_keys
 {
     public static class KeySender
     {
+        // Marker placed in dwExtraInfo so the global hook can recognize (and ignore)
+        // keys injected by this application, while still accepting keys injected by
+        // other tools such as PowerToys Keyboard Manager.
+        public static readonly IntPtr InjectedMarker = new IntPtr(0x52464B53); // "RFKS"
+
         [DllImport("user32.dll", SetLastError = true)]
         private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+        [DllImport("user32.dll")]
+        private static extern short GetAsyncKeyState(int vKey);
+
+        [DllImport("user32.dll")]
+        private static extern uint MapVirtualKey(uint uCode, uint uMapType);
+
+        private const uint MAPVK_VK_TO_VSC = 0;
+
+        /// <summary>
+        /// Returns true while any modifier key (Shift / Ctrl / Alt / Win) is held down.
+        /// </summary>
+        public static bool AnyModifierPressed()
+        {
+            int[] vks = { (int)Keys.ShiftKey, (int)Keys.ControlKey, (int)Keys.Menu, (int)Keys.LWin, (int)Keys.RWin };
+            foreach (int vk in vks)
+            {
+                if ((GetAsyncKeyState(vk) & 0x8000) != 0)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
 
         private struct INPUT
         {
@@ -79,7 +108,7 @@ namespace receive_function_keys
                             wScan = c,
                             dwFlags = KEYEVENTF_UNICODE,
                             time = 0,
-                            dwExtraInfo = IntPtr.Zero
+                            dwExtraInfo = InjectedMarker
                         }
                     }
                 };
@@ -95,7 +124,7 @@ namespace receive_function_keys
                             wScan = c,
                             dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
                             time = 0,
-                            dwExtraInfo = IntPtr.Zero
+                            dwExtraInfo = InjectedMarker
                         }
                     }
                 };
@@ -123,9 +152,12 @@ namespace receive_function_keys
             List<INPUT> inputs = new List<INPUT>();
 
             // Modifiers Down
-            if (shift) AddKeyInput(inputs, Keys.ShiftKey, false);
-            if (ctrl) AddKeyInput(inputs, Keys.ControlKey, false);
-            if (alt) AddKeyInput(inputs, Keys.Menu, false);
+            // Use the left-side virtual keys (as a physical keyboard does).
+            // Office (e.g. PowerPoint key tips) does not react reliably to the
+            // generic VK_MENU / VK_CONTROL / VK_SHIFT without a scan code.
+            if (shift) AddKeyInput(inputs, Keys.LShiftKey, false);
+            if (ctrl) AddKeyInput(inputs, Keys.LControlKey, false);
+            if (alt) AddKeyInput(inputs, Keys.LMenu, false);
 
             // Base Key Down
             if (baseKey != Keys.None) AddKeyInput(inputs, baseKey, false);
@@ -148,9 +180,9 @@ namespace receive_function_keys
             if (baseKey != Keys.None) AddKeyInput(inputs, baseKey, true);
 
             // Modifiers Up
-            if (alt) AddKeyInput(inputs, Keys.Menu, true);
-            if (ctrl) AddKeyInput(inputs, Keys.ControlKey, true);
-            if (shift) AddKeyInput(inputs, Keys.ShiftKey, true);
+            if (alt) AddKeyInput(inputs, Keys.LMenu, true);
+            if (ctrl) AddKeyInput(inputs, Keys.LControlKey, true);
+            if (shift) AddKeyInput(inputs, Keys.LShiftKey, true);
 
             // Send Up Events
             if (inputs.Count > 0)
@@ -166,7 +198,10 @@ namespace receive_function_keys
             input.u = new InputUnion();
             input.u.ki = new KEYBDINPUT();
             input.u.ki.wVk = (ushort)k;
+            // Fill in the hardware scan code like a real keyboard would
+            input.u.ki.wScan = (ushort)MapVirtualKey((uint)k, MAPVK_VK_TO_VSC);
             input.u.ki.dwFlags = up ? KEYEVENTF_KEYUP : 0;
+            input.u.ki.dwExtraInfo = InjectedMarker;
 
             if (IsExtendedKey(k))
             {

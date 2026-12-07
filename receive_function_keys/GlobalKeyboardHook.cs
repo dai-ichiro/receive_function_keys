@@ -30,6 +30,36 @@ namespace receive_function_keys
         public event EventHandler<GlobalKeyEventArgs> KeyDown;
         public event EventHandler<GlobalKeyEventArgs> KeyUp;
 
+        /// <summary>
+        /// When set, every keyboard event seen by the hook is reported here (diagnostics).
+        /// </summary>
+        public volatile Action<string> DiagnosticTrace;
+
+        private readonly System.Collections.Generic.HashSet<int> _physicalModifiers =
+            new System.Collections.Generic.HashSet<int>();
+
+        /// <summary>
+        /// True while any modifier key is physically held down on the keyboard.
+        /// </summary>
+        public bool AnyPhysicalModifierDown
+        {
+            get { lock (_physicalModifiers) { return _physicalModifiers.Count > 0; } }
+        }
+
+        private static bool IsModifierVk(int vk)
+        {
+            switch ((Keys)vk)
+            {
+                case Keys.LShiftKey: case Keys.RShiftKey: case Keys.ShiftKey:
+                case Keys.LControlKey: case Keys.RControlKey: case Keys.ControlKey:
+                case Keys.LMenu: case Keys.RMenu: case Keys.Menu:
+                case Keys.LWin: case Keys.RWin:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
         public GlobalKeyboardHook()
         {
             _proc = HookCallback;
@@ -75,8 +105,33 @@ namespace receive_function_keys
                 {
                     KBDLLHOOKSTRUCT hookStruct = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(KBDLLHOOKSTRUCT));
 
-                    // Ignore injected keys to avoid loops and interference
-                    if ((hookStruct.flags & LLKHF_INJECTED) != 0)
+                    // Diagnostic trace (only active for a short window around an action)
+                    var trace = DiagnosticTrace;
+                    if (trace != null)
+                    {
+                        string src = (hookStruct.flags & LLKHF_INJECTED) == 0 ? "physical"
+                            : hookStruct.dwExtraInfo == KeySender.InjectedMarker ? "this-app"
+                            : $"injected(extra=0x{hookStruct.dwExtraInfo.ToInt64():X})";
+                        trace($"[hook] {(isKeyDown ? "DOWN" : "UP  ")} {(Keys)hookStruct.vkCode} vk=0x{hookStruct.vkCode:X2} scan=0x{hookStruct.scanCode:X2} flags=0x{hookStruct.flags:X2} {src} t={hookStruct.time}");
+                    }
+
+                    // Track the physical state of modifier keys. GetAsyncKeyState cannot be
+                    // trusted here: PowerToys reports Ctrl as released while a remapped
+                    // shortcut (Ctrl+F9 -> F13) is active, even though the finger is still on it.
+                    if ((hookStruct.flags & LLKHF_INJECTED) == 0 && IsModifierVk(hookStruct.vkCode))
+                    {
+                        lock (_physicalModifiers)
+                        {
+                            if (isKeyDown) _physicalModifiers.Add(hookStruct.vkCode);
+                            else _physicalModifiers.Remove(hookStruct.vkCode);
+                        }
+                    }
+
+                    // Ignore only keys injected by this application (to avoid loops).
+                    // Keys injected by other tools (e.g. PowerToys Keyboard Manager
+                    // remapping Ctrl+F9 -> F13) must still be processed.
+                    if ((hookStruct.flags & LLKHF_INJECTED) != 0 &&
+                        hookStruct.dwExtraInfo == KeySender.InjectedMarker)
                     {
                         return CallNextHookEx(_hookID, nCode, wParam, lParam);
                     }
