@@ -1,5 +1,9 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
@@ -9,6 +13,8 @@ namespace receive_function_keys
     {
         private GlobalKeyboardHook _globalKeyboardHook;
         private ConfigRoot _config;
+        private readonly ConcurrentDictionary<string, ManualResetEventSlim> _heldTriggers =
+            new ConcurrentDictionary<string, ManualResetEventSlim>();
 
         public Form1()
         {
@@ -47,14 +53,104 @@ namespace receive_function_keys
                 // Mark as handled to block the key from reaching other applications
                 e.Handled = true;
 
+                // Ignore auto-repeat while the trigger key is held down
+                if (_heldTriggers.ContainsKey(keyName))
+                {
+                    return;
+                }
+
+                var released = new ManualResetEventSlim(false);
+                _heldTriggers[keyName] = released;
+
+                // Start diagnostic tracing of all key events while the action runs
+                if (_config.Settings.LoggingEnabled)
+                {
+                    Interlocked.Increment(ref _traceUsers);
+                    _globalKeyboardHook.DiagnosticTrace = msg => Logger.Log(msg, true);
+                    Logger.Log($"[trace] start (trigger {keyName} DOWN)", true);
+                }
+
                 // Execute actions asynchronously to avoid blocking the hook thread
                 var actions = _config.Actions[keyName];
                 Task.Run(() =>
                 {
                     Logger.Log($"Trigger key detected: {keyName}", _config.Settings.LoggingEnabled);
+
+                    // Wait until the trigger key and all modifier keys are released.
+                    // When the trigger comes from a remapped shortcut (e.g. PowerToys
+                    // Ctrl+F9 -> F13), the physical Ctrl is still held at this point and
+                    // would combine with the keys we send (Alt becomes Ctrl+Alt, which
+                    // breaks PowerPoint's key tips).
+                    WaitForKeysReleased(released);
+
+                    if (_config.Settings.LoggingEnabled)
+                    {
+                        Logger.Log($"[trace] foreground: {GetForegroundInfo()}", true);
+                    }
+
                     ExecuteActions(actions);
+
+                    if (_config.Settings.LoggingEnabled)
+                    {
+                        // Keep tracing a little longer to catch late events
+                        Thread.Sleep(1500);
+                        if (Interlocked.Decrement(ref _traceUsers) == 0)
+                        {
+                            _globalKeyboardHook.DiagnosticTrace = null;
+                        }
+                        Logger.Log("[trace] end", true);
+                    }
                 });
             }
+        }
+
+        private int _traceUsers;
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+        private static string GetForegroundInfo()
+        {
+            try
+            {
+                IntPtr hwnd = GetForegroundWindow();
+                GetWindowThreadProcessId(hwnd, out uint pid);
+                using (var p = Process.GetProcessById((int)pid))
+                {
+                    return $"{p.ProcessName} (pid {pid}, hwnd 0x{hwnd.ToInt64():X})";
+                }
+            }
+            catch (Exception ex)
+            {
+                return $"unknown ({ex.Message})";
+            }
+        }
+
+        private void WaitForKeysReleased(ManualResetEventSlim triggerReleased)
+        {
+            const int timeoutMs = 3000;
+            var sw = Stopwatch.StartNew();
+
+            if (!triggerReleased.Wait(timeoutMs))
+            {
+                Logger.Log("Timed out waiting for trigger key release.", _config.Settings.LoggingEnabled);
+            }
+
+            while (_globalKeyboardHook.AnyPhysicalModifierDown || KeySender.AnyModifierPressed())
+            {
+                if (sw.ElapsedMilliseconds > timeoutMs)
+                {
+                    Logger.Log("Timed out waiting for modifier keys release.", _config.Settings.LoggingEnabled);
+                    break;
+                }
+                Thread.Sleep(10);
+            }
+
+            // Give the target application a moment to settle after the key releases
+            Thread.Sleep(50);
         }
 
         private void OnGlobalKeyUp(object sender, GlobalKeyEventArgs e)
@@ -66,6 +162,11 @@ namespace receive_function_keys
             {
                 // Mark as handled to block the key Up event from reaching other applications
                 e.Handled = true;
+
+                if (_heldTriggers.TryRemove(keyName, out var released))
+                {
+                    released.Set();
+                }
             }
         }
 
